@@ -2,13 +2,13 @@ namespace todo
 
 priv const ERR_UNAUTHORIZED: i32 = -32001i32
 priv const ERR_NOT_FOUND: i32 = -32004i32
+priv const FALLBACK_ERR: str = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"Internal error\"},\"id\":null}"
 
 @derive(sql.Row)
 priv struct TodoRow {
     id: i64
     title: str
     done: i64
-    created_at: i64
 }
 
 @derive(std.Json)
@@ -16,7 +16,6 @@ pub struct Todo {
     pub id: i64
     pub title: str
     pub done: bool
-    pub created_at: i64
 }
 
 @derive(std.Json)
@@ -68,42 +67,28 @@ priv struct RpcTiming {
     db_ns: u64
 }
 
-priv fn row_to_todo(move row: TodoRow) -> Todo {
-    Todo {
-        id: row.id
-        title: row.title
-        done: row.done != 0
-        created_at: row.created_at
-    }
-}
-
-priv fn clone_todo(t: Todo) -> Todo {
-    Todo {
-        id: t.id
-        title: t.title.clone()
-        done: t.done
-        created_at: t.created_at
-    }
-}
-
-priv fn publish_upsert(user_id: str, todo: Todo) needs { http.SseHub } {
-    let data = std.json.encode<SyncUpsert>(SyncUpsert { kind: "upsert", todo: clone_todo(todo) })
+priv fn finish_upsert(user_id: str, move row: TodoRow) -> str needs { http.SseHub } {
+    let todo = Todo { id: row.id, title: row.title, done: row.done != 0 }
+    let data = std.json.encode<SyncUpsert>(SyncUpsert {
+        kind: "upsert"
+        todo: Todo { id: todo.id, title: todo.title.clone(), done: todo.done }
+    })
     let _ = http.SseHub.publish(user_id, http.SseFrame { event: "sync", data })
+    std.json.encode<TodoResult>(TodoResult { todo })
 }
 
-priv fn publish_delete(user_id: str, id: i64) needs { http.SseHub } {
-    let data = std.json.encode<SyncDelete>(SyncDelete { kind: "delete", id })
-    let _ = http.SseHub.publish(user_id, http.SseFrame { event: "sync", data })
-}
-
-/// Shared query used by both `GET /` bootstrap injection and `todos.list` RPC.
 pub fn query_user_todos(user_id: str) -> Vec<Todo> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT id, title, done, created_at FROM todos WHERE user_id = $user_id ORDER BY done ASC, id DESC".query_as<TodoRow>()?
+    let rows = sql"SELECT id, title, done FROM todos WHERE user_id = $user_id ORDER BY done ASC, id DESC".query_as<TodoRow>()?
     let todos: Vec<Todo> = []
     for row in move rows {
-        todos.push(row_to_todo(move row))
+        todos.push(Todo { id: row.id, title: row.title, done: row.done != 0 })
     }
     todos
+}
+
+priv fn decode_params<T: std.Json>(raw_params: Option<str>) -> T fails { jsonrpc.RpcError } {
+    let .Some(raw) = raw_params else { fail jsonrpc.RpcError.invalid_params("missing params") }
+    try { std.json.decode<T>(raw)? } catch { std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid params") }
 }
 
 priv fn validate_title(raw: str) -> str fails { jsonrpc.RpcError } {
@@ -114,53 +99,45 @@ priv fn validate_title(raw: str) -> str fails { jsonrpc.RpcError } {
     trimmed
 }
 
-priv fn is_json_array(payload: [u8]) -> bool {
-    for i in 0..payload.len() {
-        let b = payload[i]
-        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
-            continue
+priv fn exec_method_db(
+    user_id: str,
+    method: str,
+    raw_params: Option<str>,
+) -> str needs { sql.Db, std.sys.Clock, http.SseHub } fails { jsonrpc.RpcError, sql.Error } {
+    match method {
+        "todos.list" => std.json.encode<TodoListResult>(TodoListResult { todos: query_user_todos(user_id)? })
+        "todos.create" => {
+            let p = decode_params<CreateTodoParams>(raw_params)?
+            let title = validate_title(p.title)?
+            let now_ms = std.time.wall_ns() / 1_000_000
+            let row = sql"INSERT INTO todos(user_id, title, done, created_at) VALUES($user_id, $title, 0, $now_ms) RETURNING id, title, done".returning_one<TodoRow>()?
+            finish_upsert(user_id, move row)
         }
-        return b == 91u8
-    }
-    false
-}
-
-priv fn rpc_response(req: http.Request, move body: str, tm: RpcTiming, t0: u64) -> http.Response {
-    text_response_maybe_gzip(
-        req,
-        200,
-        move body,
-        "application/json; charset=utf-8",
-        "no-store",
-        1024u64,
-        tm.auth_ns,
-        tm.db_ns,
-        t0,
-        .None,
-    )
-}
-
-priv fn encode_rpc_error(req: http.Request, id: jsonrpc.Id, err: jsonrpc.RpcError, tm: RpcTiming, t0: u64) -> http.Response {
-    let out = std.bytes.Bytes.new()
-    jsonrpc.encode_error_into(id, err, mut out)
-    let text = out.to_str() ?? "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"Internal error\"},\"id\":null}"
-    rpc_response(req, move text, tm, t0)
-}
-
-priv fn require_session(req: http.Request, mut tm: RpcTiming) -> oath.Current needs { oath.Auth } fails { jsonrpc.RpcError } {
-    let ta = std.perf.now_ns()
-    let session = try {
-        oath.http.session(req)?
-    } catch {
-        _ => {
-            tm.auth_ns += std.perf.now_ns() - ta
-            fail jsonrpc.RpcError.internal_error("Failed to load session")
+        "todos.toggle" => {
+            let p = decode_params<TodoIdParams>(raw_params)?
+            let .Some(row) = sql"UPDATE todos SET done = CASE WHEN done = 0 THEN 1 ELSE 0 END WHERE id = ${p.id} AND user_id = $user_id RETURNING id, title, done".returning_opt<TodoRow>()? else {
+                fail jsonrpc.RpcError.new(ERR_NOT_FOUND, "Todo not found")
+            }
+            finish_upsert(user_id, move row)
         }
-    }
-    tm.auth_ns += std.perf.now_ns() - ta
-    match session {
-        .Some(now) => now
-        .None => fail jsonrpc.RpcError.new(ERR_UNAUTHORIZED, "Unauthorized")
+        "todos.rename" => {
+            let p = decode_params<RenameTodoParams>(raw_params)?
+            let title = validate_title(p.title)?
+            let .Some(row) = sql"UPDATE todos SET title = $title WHERE id = ${p.id} AND user_id = $user_id RETURNING id, title, done".returning_opt<TodoRow>()? else {
+                fail jsonrpc.RpcError.new(ERR_NOT_FOUND, "Todo not found")
+            }
+            finish_upsert(user_id, move row)
+        }
+        "todos.delete" => {
+            let p = decode_params<TodoIdParams>(raw_params)?
+            let count = sql"DELETE FROM todos WHERE id = ${p.id} AND user_id = $user_id".exec()?
+            if count > 0 {
+                let data = std.json.encode<SyncDelete>(SyncDelete { kind: "delete", id: p.id })
+                let _ = http.SseHub.publish(user_id, http.SseFrame { event: "sync", data })
+            }
+            std.json.encode<DeleteResult>(DeleteResult { deleted: count > 0 })
+        }
+        _ => fail jsonrpc.RpcError.method_not_found_name(method)
     }
 }
 
@@ -170,256 +147,118 @@ priv fn exec_method_json(
     raw_params: Option<str>,
     mut tm: RpcTiming,
 ) -> str needs { sql.Db, std.sys.Clock, http.SseHub } fails { jsonrpc.RpcError } {
-    if method == "todos.list" {
-        let td = std.perf.now_ns()
-        let todos = try {
-            query_user_todos(user_id)?
-        } catch {
-            _ => {
-                tm.db_ns += std.perf.now_ns() - td
-                fail jsonrpc.RpcError.internal_error("Database error")
-            }
+    let td = std.perf.now_ns()
+    let out = try {
+        exec_method_db(user_id, method, raw_params)?
+    } catch {
+        jsonrpc.RpcError { code, message, data } => {
+            tm.db_ns += std.perf.now_ns() - td
+            fail jsonrpc.RpcError { code, message, data }
         }
-        tm.db_ns += std.perf.now_ns() - td
-        return std.json.encode<TodoListResult>(TodoListResult { todos })
+        _ => {
+            tm.db_ns += std.perf.now_ns() - td
+            fail jsonrpc.RpcError.internal_error("Database error")
+        }
     }
-
-    if method == "todos.create" {
-        let .Some(raw) = raw_params else { fail jsonrpc.RpcError.invalid_params("missing params") }
-        let p = try { std.json.decode<CreateTodoParams>(raw)? } catch { std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid params") }
-        let title = validate_title(p.title)?
-        let now_ms = std.time.wall_ns() / 1_000_000
-        let td = std.perf.now_ns()
-        let row = try {
-            sql"INSERT INTO todos(user_id, title, done, created_at) VALUES($user_id, $title, 0, $now_ms) RETURNING id, title, done, created_at".returning_one<TodoRow>()?
-        } catch {
-            _ => {
-                tm.db_ns += std.perf.now_ns() - td
-                fail jsonrpc.RpcError.internal_error("Database error")
-            }
-        }
-        tm.db_ns += std.perf.now_ns() - td
-        let todo = row_to_todo(move row)
-        publish_upsert(user_id, todo)
-        return std.json.encode<TodoResult>(TodoResult { todo })
-    }
-
-    if method == "todos.toggle" {
-        let .Some(raw) = raw_params else { fail jsonrpc.RpcError.invalid_params("missing params") }
-        let p = try { std.json.decode<TodoIdParams>(raw)? } catch { std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid params") }
-        let td = std.perf.now_ns()
-        let found = try {
-            sql"UPDATE todos SET done = CASE WHEN done = 0 THEN 1 ELSE 0 END WHERE id = ${p.id} AND user_id = $user_id RETURNING id, title, done, created_at".returning_opt<TodoRow>()?
-        } catch {
-            _ => {
-                tm.db_ns += std.perf.now_ns() - td
-                fail jsonrpc.RpcError.internal_error("Database error")
-            }
-        }
-        tm.db_ns += std.perf.now_ns() - td
-        let .Some(row) = found else {
-            fail jsonrpc.RpcError.new(ERR_NOT_FOUND, "Todo not found")
-        }
-        let todo = row_to_todo(move row)
-        publish_upsert(user_id, todo)
-        return std.json.encode<TodoResult>(TodoResult { todo })
-    }
-
-    if method == "todos.rename" {
-        let .Some(raw) = raw_params else { fail jsonrpc.RpcError.invalid_params("missing params") }
-        let p = try { std.json.decode<RenameTodoParams>(raw)? } catch { std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid params") }
-        let title = validate_title(p.title)?
-        let td = std.perf.now_ns()
-        let found = try {
-            sql"UPDATE todos SET title = $title WHERE id = ${p.id} AND user_id = $user_id RETURNING id, title, done, created_at".returning_opt<TodoRow>()?
-        } catch {
-            _ => {
-                tm.db_ns += std.perf.now_ns() - td
-                fail jsonrpc.RpcError.internal_error("Database error")
-            }
-        }
-        tm.db_ns += std.perf.now_ns() - td
-        let .Some(row) = found else {
-            fail jsonrpc.RpcError.new(ERR_NOT_FOUND, "Todo not found")
-        }
-        let todo = row_to_todo(move row)
-        publish_upsert(user_id, todo)
-        return std.json.encode<TodoResult>(TodoResult { todo })
-    }
-
-    if method == "todos.delete" {
-        let .Some(raw) = raw_params else { fail jsonrpc.RpcError.invalid_params("missing params") }
-        let p = try { std.json.decode<TodoIdParams>(raw)? } catch { std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid params") }
-        let td = std.perf.now_ns()
-        let count = try {
-            sql"DELETE FROM todos WHERE id = ${p.id} AND user_id = $user_id".exec()?
-        } catch {
-            _ => {
-                tm.db_ns += std.perf.now_ns() - td
-                fail jsonrpc.RpcError.internal_error("Database error")
-            }
-        }
-        tm.db_ns += std.perf.now_ns() - td
-        if count > 0 {
-            publish_delete(user_id, p.id)
-        }
-        return std.json.encode<DeleteResult>(DeleteResult { deleted: count > 0 })
-    }
-
-    fail jsonrpc.RpcError.method_not_found_name(method)
+    tm.db_ns += std.perf.now_ns() - td
+    out
 }
 
-priv fn is_todo_method(method: str) -> bool {
-    method == "todos.list" || method == "todos.create" || method == "todos.toggle" || method == "todos.rename" || method == "todos.delete"
+priv fn rpc_response(req: http.Request, move body: str, tm: RpcTiming, t0: u64) -> http.Response {
+    text_response_maybe_gzip(req, 200, move body, "application/json; charset=utf-8", "no-store", 1024u64, tm.auth_ns, tm.db_ns, t0, .None)
 }
 
-priv fn handle_single_rpc(req: http.Request, mut tm: RpcTiming, t0: u64) -> http.Response needs { oath.Auth, sql.Db, std.sys.Clock, http.SseHub } {
-    let view = try {
-        jsonrpc.parse_request_view(req.body_bytes())?
-    } catch {
-        jsonrpc.Error { kind, .. } => {
-            let err = if kind is .ParseError {
-                jsonrpc.RpcError.parse_error()
-            } else {
-                jsonrpc.RpcError.invalid_request()
-            }
-            return encode_rpc_error(req, jsonrpc.Id.Null, err, tm, t0)
-        }
-    }
-
-    let .Some(id_view) = view.id else {
-        return http.Response.status(204)
-    }
-
-    let id = try {
-        id_view.to_id()?
-    } catch {
-        jsonrpc.Error { .. } => return encode_rpc_error(req, jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request(), tm, t0)
-    }
-
-    let method = try {
-        view.method_str()?
-    } catch {
-        jsonrpc.Error { .. } => return encode_rpc_error(req, id, jsonrpc.RpcError.invalid_request(), tm, t0)
-    }
-
-    if !is_todo_method(method) {
-        return encode_rpc_error(req, id, jsonrpc.RpcError.method_not_found_name(method), tm, t0)
-    }
-
-    let raw_params: Option<str> = if view.has_params {
-        try {
-            .Some(std.text.from_utf8_slice(view.params_raw)?)
-        } catch {
-            std.Malformed { .. } => return encode_rpc_error(req, id, jsonrpc.RpcError.invalid_params("invalid params"), tm, t0)
-        }
-    } else {
-        .None
-    }
-
-    let result_json = try {
-        let now = require_session(req, mut tm)?
-        exec_method_json(now.user.id, method, raw_params, mut tm)?
-    } catch {
-        jsonrpc.RpcError { code, message, data } => return encode_rpc_error(req, id, jsonrpc.RpcError { code, message, data }, tm, t0)
-    }
-
+priv fn encode_rpc_error(req: http.Request, id: jsonrpc.Id, err: jsonrpc.RpcError, tm: RpcTiming, t0: u64) -> http.Response {
     let out = std.bytes.Bytes.new()
-    try {
-        jsonrpc.encode_result_raw_into(id, result_json, mut out)?
-    } catch {
-        jsonrpc.Error { .. } => return encode_rpc_error(req, jsonrpc.Id.Null, jsonrpc.RpcError.internal_error("Encoding error"), tm, t0)
-    }
-    let text = out.to_str() ?? "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"Internal error\"},\"id\":null}"
+    jsonrpc.encode_error_into(id, err, mut out)
+    let text = out.to_str() ?? FALLBACK_ERR.clone()
     rpc_response(req, move text, tm, t0)
 }
 
-priv fn handle_batch_rpc(req: http.Request, mut tm: RpcTiming, t0: u64) -> http.Response needs { oath.Auth, sql.Db, std.sys.Clock, http.SseHub } {
-    let incoming = try {
-        jsonrpc.parse_incoming_bytes(req.body_bytes())?
-    } catch {
-        jsonrpc.Error { kind, .. } => {
-            let err = if kind is .ParseError {
-                jsonrpc.RpcError.parse_error()
-            } else {
-                jsonrpc.RpcError.invalid_request()
+priv fn dispatch_item(
+    req: http.Request,
+    move item: jsonrpc.IncomingItem,
+    mut checked: bool,
+    mut uid: Option<str>,
+    mut tm: RpcTiming,
+) -> Option<jsonrpc.Response> needs { oath.Auth, sql.Db, std.sys.Clock, http.SseHub } {
+    match move item {
+        jsonrpc.IncomingItem.Notification { .. } => .None
+        jsonrpc.IncomingItem.Invalid { id, error } => .Some(jsonrpc.Response.err(move id, move error))
+        jsonrpc.IncomingItem.Request { request } => {
+            let jsonrpc.Request { id, method, params } = move request
+            if !checked {
+                checked = true
+                let ta = std.perf.now_ns()
+                let session = oath.http.session(req) ?? .None
+                tm.auth_ns += std.perf.now_ns() - ta
+                uid = match session {
+                    .Some(now) => .Some(now.user.id)
+                    .None => .None
+                }
             }
-            return encode_rpc_error(req, jsonrpc.Id.Null, err, tm, t0)
+            let .Some(user_id) = uid.clone() else {
+                return .Some(jsonrpc.Response.err(move id, jsonrpc.RpcError.new(ERR_UNAUTHORIZED, "Unauthorized")))
+            }
+            let resp = try {
+                let result_json = exec_method_json(user_id, method, params, mut tm)?
+                jsonrpc.Response.ok_raw(id.clone(), move result_json)?
+            } catch {
+                jsonrpc.RpcError { code, message, data } => jsonrpc.Response.err(move id, jsonrpc.RpcError { code, message, data })
+                jsonrpc.Error { .. } => jsonrpc.Response.err(move id, jsonrpc.RpcError.internal_error("Encoding error"))
+            }
+            .Some(resp)
         }
     }
-
-    let items: Vec<jsonrpc.IncomingItem> = match move incoming {
-        jsonrpc.Incoming.Batch { items } => items
-        jsonrpc.Incoming.Single { item } => [item]
-    }
-
-    let cached_user_id: Option<str> = .None
-    let session_checked: bool = false
-    let responses: Vec<jsonrpc.Response> = []
-
-    for item in move items {
-        match move item {
-            jsonrpc.IncomingItem.Notification { .. } => (),
-            jsonrpc.IncomingItem.Invalid { id, error } => {
-                responses.push(jsonrpc.Response.err(move id, move error))
-            }
-            jsonrpc.IncomingItem.Request { request } => {
-                let jsonrpc.Request { id, method, params } = move request
-                if !is_todo_method(method) {
-                    responses.push(jsonrpc.Response.err(move id, jsonrpc.RpcError.method_not_found_name(method)))
-                    continue
-                }
-                if !session_checked {
-                    session_checked = true
-                    let ta = std.perf.now_ns()
-                    let session = oath.http.session(req) ?? .None
-                    tm.auth_ns += std.perf.now_ns() - ta
-                    cached_user_id = match session {
-                        .Some(now) => .Some(now.user.id)
-                        .None => .None
-                    }
-                }
-                let .Some(uid) = cached_user_id.clone() else {
-                    responses.push(jsonrpc.Response.err(move id, jsonrpc.RpcError.new(ERR_UNAUTHORIZED, "Unauthorized")))
-                    continue
-                }
-                let resp = try {
-                    let result_json = exec_method_json(uid, method, params, mut tm)?
-                    jsonrpc.Response.ok_raw(id.clone(), move result_json)?
-                } catch {
-                    jsonrpc.RpcError { code, message, data } => jsonrpc.Response.err(move id, jsonrpc.RpcError { code, message, data })
-                    jsonrpc.Error { .. } => jsonrpc.Response.err(move id, jsonrpc.RpcError.internal_error("Encoding error"))
-                }
-                responses.push(resp)
-            }
-        }
-    }
-
-    if responses.is_empty() {
-        return http.Response.status(204)
-    }
-
-    let out = std.bytes.Bytes.new()
-    try {
-        jsonrpc.encode_response_batch_into(responses, mut out)?
-    } catch {
-        jsonrpc.Error { .. } => return encode_rpc_error(req, jsonrpc.Id.Null, jsonrpc.RpcError.internal_error("Encoding error"), tm, t0)
-    }
-    let text = out.to_str() ?? "[]"
-    rpc_response(req, move text, tm, t0)
 }
 
 pub fn handle_rpc(req: http.Request) -> http.Response needs { oath.Auth, sql.Db, std.sys.Clock, http.SseHub } {
     let t0 = std.perf.now_ns()
     let tm = RpcTiming { auth_ns: 0u64, db_ns: 0u64 }
-
     if !oath.http.from_our_pages(req) {
         return http.Response.status(403)
     }
 
-    if is_json_array(req.body_bytes()) {
-        handle_batch_rpc(req, mut tm, t0)
-    } else {
-        handle_single_rpc(req, mut tm, t0)
+    let incoming = try {
+        jsonrpc.parse_incoming_bytes(req.body_bytes())?
+    } catch {
+        jsonrpc.Error { kind, .. } => {
+            let err = if kind is .ParseError { jsonrpc.RpcError.parse_error() } else { jsonrpc.RpcError.invalid_request() }
+            return encode_rpc_error(req, jsonrpc.Id.Null, err, tm, t0)
+        }
     }
+
+    let checked: bool = false
+    let uid: Option<str> = .None
+    let out = std.bytes.Bytes.new()
+
+    match move incoming {
+        jsonrpc.Incoming.Single { item } => {
+            let .Some(resp) = dispatch_item(req, move item, mut checked, mut uid, mut tm) else {
+                return http.Response.status(204)
+            }
+            try {
+                jsonrpc.encode_response_into(resp, mut out)?
+            } catch {
+                jsonrpc.Error { .. } => return encode_rpc_error(req, jsonrpc.Id.Null, jsonrpc.RpcError.internal_error("Encoding error"), tm, t0)
+            }
+        }
+        jsonrpc.Incoming.Batch { items } => {
+            let responses: Vec<jsonrpc.Response> = []
+            for item in move items {
+                if dispatch_item(req, move item, mut checked, mut uid, mut tm) is .Some(resp) {
+                    responses.push(resp)
+                }
+            }
+            if responses.is_empty() { return http.Response.status(204) }
+            try {
+                jsonrpc.encode_response_batch_into(responses, mut out)?
+            } catch {
+                jsonrpc.Error { .. } => return encode_rpc_error(req, jsonrpc.Id.Null, jsonrpc.RpcError.internal_error("Encoding error"), tm, t0)
+            }
+        }
+    }
+
+    let text = out.to_str() ?? FALLBACK_ERR.clone()
+    rpc_response(req, move text, tm, t0)
 }

@@ -19,7 +19,7 @@ Clone https://github.com/asomervell/blood-todo, install Blood (https://github.co
 - `main.blood` — HTTP server, SQLite (`bsqlite`) migrations, pre-compressed Brotli/gzip delivery, 1-RTT initial state bootstrap, and live SSE sync (`/events`).
 - `rpc.blood` — Authenticated JSON-RPC 2.0 (`POST /rpc`, with batching) and `Server-Timing` headers.
 - `todos_tests.blood` — In-memory integration tests (`blood test`).
-- `web/` — Lean black-and-white SolidJS UI (~11.5 KB Brotli JS, inlined CSS, built-in Perf viewer).
+- `web/` — Lean black-and-white SolidJS UI (~10 KB Brotli JS, inlined CSS, built-in Perf viewer).
 
 ## Run it manually
 

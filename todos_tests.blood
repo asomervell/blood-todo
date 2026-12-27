@@ -15,22 +15,12 @@ priv fn test_assets() -> StaticAssets {
     }
 }
 
-priv fn same_origin_rpc(body: str) -> http.TestReq {
-    http.TestReq.post("/rpc")
-        .header("Origin", "http://localhost:3000")
-        .header("Content-Type", "application/json")
-        .body_text(body)
+priv fn rpc_as(user: oath.testing.SignedIn, body: str) -> http.TestRes needs { http.Exchange, oath.Auth } {
+    http.call_exchange(oath.testing.page(http.TestReq.post("/rpc").body_text(body), user))
 }
 
-priv fn decode_rpc_resp(body: str) -> jsonrpc.Response fails { jsonrpc.Error } {
-    jsonrpc.parse_response(body)?
-}
-
-priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
-    bytes[at].to_u32()
-        | (bytes[at + 1u64].to_u32() << 8u32)
-        | (bytes[at + 2u64].to_u32() << 16u32)
-        | (bytes[at + 3u64].to_u32() << 24u32)
+priv fn rpc_json(user: oath.testing.SignedIn, body: str) -> jsonrpc.Response needs { http.Exchange, oath.Auth } fails { std.Malformed, jsonrpc.Error } {
+    jsonrpc.parse_response(rpc_as(user, body).body_text()?)?
 }
 
 test "unauthenticated rpc returns -32001 unauthorized with Server-Timing" {
@@ -38,14 +28,16 @@ test "unauthenticated rpc returns -32001 unauthorized with Server-Timing" {
         let _ = oath.migrate()?
         let _ = sql.migrate(tables())?
         provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
-            let res = http.call_exchange(same_origin_rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"todos.list\"}"))
+            let req = http.TestReq.post("/rpc")
+                .header("Origin", "http://localhost:3000")
+                .header("Content-Type", "application/json")
+                .body_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"todos.list\"}")
+            let res = http.call_exchange(req)
             assert res.status == 200
             let .Some(timing) = res.header("Server-Timing") else { assert false; return }
             assert timing.contains("auth;dur=")
             assert timing.contains("total;dur=")
-            let parsed = decode_rpc_resp(res.body_text()?)?
-            assert parsed.is_err()
-            let .Some(err) = parsed.error() else { assert false; return }
+            let .Some(err) = jsonrpc.parse_response(res.body_text()?)?.error() else { assert false; return }
             assert err.code == -32001i32
         }
     }
@@ -74,33 +66,25 @@ test "signed-in user full todo crud flow" {
         provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
             let ada = oath.testing.signed_in("ada@example.com")?
 
-            let create_req = oath.testing.page(http.TestReq.post("/rpc").body_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"todos.create\",\"params\":{\"title\":\"  Buy milk  \"}}"), ada)
-            let created_res = http.call_exchange(create_req)
-            assert created_res.status == 200
-            let created = decode_rpc_resp(created_res.body_text()?)?.decode_result<TodoResult>()?
+            let created = rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"todos.create\",\"params\":{\"title\":\"  Buy milk  \"}}")?.decode_result<TodoResult>()?
             assert created.todo.title == "Buy milk"
             assert !created.todo.done
 
             let id = created.todo.id
-            let toggle_req = oath.testing.page(http.TestReq.post("/rpc").body_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"todos.toggle\",\"params\":{\"id\":$id}}"), ada)
-            let toggled = decode_rpc_resp(http.call_exchange(toggle_req).body_text()?)?.decode_result<TodoResult>()?
+            let toggled = rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"todos.toggle\",\"params\":{\"id\":$id}}")?.decode_result<TodoResult>()?
             assert toggled.todo.done
 
-            let rename_req = oath.testing.page(http.TestReq.post("/rpc").body_text("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"todos.rename\",\"params\":{\"id\":$id,\"title\":\"Buy oat milk\"}}"), ada)
-            let renamed = decode_rpc_resp(http.call_exchange(rename_req).body_text()?)?.decode_result<TodoResult>()?
+            let renamed = rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"todos.rename\",\"params\":{\"id\":$id,\"title\":\"Buy oat milk\"}}")?.decode_result<TodoResult>()?
             assert renamed.todo.title == "Buy oat milk"
 
-            let list_req = oath.testing.page(http.TestReq.post("/rpc").body_text("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"todos.list\"}"), ada)
-            let listed = decode_rpc_resp(http.call_exchange(list_req).body_text()?)?.decode_result<TodoListResult>()?
+            let listed = rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"todos.list\"}")?.decode_result<TodoListResult>()?
             assert listed.todos.len() == 1
             assert listed.todos[0].title == "Buy oat milk"
 
-            let del_req = oath.testing.page(http.TestReq.post("/rpc").body_text("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"todos.delete\",\"params\":{\"id\":$id}}"), ada)
-            let deleted = decode_rpc_resp(http.call_exchange(del_req).body_text()?)?.decode_result<DeleteResult>()?
+            let deleted = rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"todos.delete\",\"params\":{\"id\":$id}}")?.decode_result<DeleteResult>()?
             assert deleted.deleted
 
-            let empty_req = oath.testing.page(http.TestReq.post("/rpc").body_text("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"todos.list\"}"), ada)
-            let empty = decode_rpc_resp(http.call_exchange(empty_req).body_text()?)?.decode_result<TodoListResult>()?
+            let empty = rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"todos.list\"}")?.decode_result<TodoListResult>()?
             assert empty.todos.len() == 0
         }
     }
@@ -114,22 +98,16 @@ test "users cannot read or modify another users todos" {
             let ada = oath.testing.signed_in("ada@example.com")?
             let bob = oath.testing.signed_in("bob@example.com")?
 
-            let created = decode_rpc_resp(http.call_exchange(oath.testing.page(http.TestReq.post("/rpc").body_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"todos.create\",\"params\":{\"title\":\"Ada secret\"}}"), ada)).body_text()?)?.decode_result<TodoResult>()?
-            let id = created.todo.id
+            let id = rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"todos.create\",\"params\":{\"title\":\"Ada secret\"}}")?.decode_result<TodoResult>()?.todo.id
+            assert rpc_json(bob, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"todos.list\"}")?.decode_result<TodoListResult>()?.todos.len() == 0
 
-            let bob_list = decode_rpc_resp(http.call_exchange(oath.testing.page(http.TestReq.post("/rpc").body_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"todos.list\"}"), bob)).body_text()?)?.decode_result<TodoListResult>()?
-            assert bob_list.todos.len() == 0
-
-            let bob_toggle = decode_rpc_resp(http.call_exchange(oath.testing.page(http.TestReq.post("/rpc").body_text("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"todos.toggle\",\"params\":{\"id\":$id}}"), bob)).body_text()?)?
-            let .Some(toggle_err) = bob_toggle.error() else { assert false; return }
+            let .Some(toggle_err) = rpc_json(bob, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"todos.toggle\",\"params\":{\"id\":$id}}")?.error() else { assert false; return }
             assert toggle_err.code == -32004i32
 
-            let bob_rename = decode_rpc_resp(http.call_exchange(oath.testing.page(http.TestReq.post("/rpc").body_text("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"todos.rename\",\"params\":{\"id\":$id,\"title\":\"Hacked\"}}"), bob)).body_text()?)?
-            let .Some(rename_err) = bob_rename.error() else { assert false; return }
+            let .Some(rename_err) = rpc_json(bob, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"todos.rename\",\"params\":{\"id\":$id,\"title\":\"Hacked\"}}")?.error() else { assert false; return }
             assert rename_err.code == -32004i32
 
-            let bob_del = decode_rpc_resp(http.call_exchange(oath.testing.page(http.TestReq.post("/rpc").body_text("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"todos.delete\",\"params\":{\"id\":$id}}"), bob)).body_text()?)?.decode_result<DeleteResult>()?
-            assert !bob_del.deleted
+            assert !rpc_json(bob, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"todos.delete\",\"params\":{\"id\":$id}}")?.decode_result<DeleteResult>()?.deleted
         }
     }
 }
@@ -141,16 +119,13 @@ test "jsonrpc errors for parse, method not found, and invalid params" {
         provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
             let ada = oath.testing.signed_in("ada@example.com")?
 
-            let bad_json = decode_rpc_resp(http.call_exchange(oath.testing.page(http.TestReq.post("/rpc").body_text("{not json"), ada)).body_text()?)?
-            let .Some(parse_err) = bad_json.error() else { assert false; return }
+            let .Some(parse_err) = rpc_json(ada, "{not json")?.error() else { assert false; return }
             assert parse_err.code == -32700i32
 
-            let unknown = decode_rpc_resp(http.call_exchange(oath.testing.page(http.TestReq.post("/rpc").body_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"dev.letters\"}"), ada)).body_text()?)?
-            let .Some(method_err) = unknown.error() else { assert false; return }
+            let .Some(method_err) = rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"todos.unknown\"}")?.error() else { assert false; return }
             assert method_err.code == -32601i32
 
-            let blank = decode_rpc_resp(http.call_exchange(oath.testing.page(http.TestReq.post("/rpc").body_text("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"todos.create\",\"params\":{\"title\":\"   \"}}"), ada)).body_text()?)?
-            let .Some(param_err) = blank.error() else { assert false; return }
+            let .Some(param_err) = rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"todos.create\",\"params\":{\"title\":\"   \"}}")?.error() else { assert false; return }
             assert param_err.code == -32602i32
         }
     }
@@ -174,8 +149,7 @@ priv struct EscapeSample {
 }
 
 test "escape_script_json escapes HTML delimiters and round-trips through json decode" {
-    let orig = EscapeSample { text: "</script><img onerror=1>&done" }
-    let encoded = std.json.encode<EscapeSample>(orig)
+    let encoded = std.json.encode<EscapeSample>(EscapeSample { text: "</script><img onerror=1>&done" })
     let escaped = escape_script_json(move encoded)
     assert !escaped.contains("<")
     assert !escaped.contains(">")
@@ -183,49 +157,31 @@ test "escape_script_json escapes HTML delimiters and round-trips through json de
     assert escaped.contains("\\u003c")
     assert escaped.contains("\\u003e")
     assert escaped.contains("\\u0026")
-    let decoded = std.json.decode<EscapeSample>(escaped)?
-    assert decoded.text == "</script><img onerror=1>&done"
-}
-
-test "gzip_encode produces valid RFC 1952 envelope and trailer" {
-    let input = "hello blood gzip hello blood gzip hello blood gzip 1234567890"
-    let gz = gzip_encode(input, 1u8)
-    assert gz.len() > 18u64
-    assert gz[0] == 0x1fu8
-    assert gz[1] == 0x8bu8
-    assert gz[2] == 0x08u8
-    let trailer_at = gz.len() - 8u64
-    assert read_u32_le(gz, trailer_at) == std.hash.crc32(input)
-    assert read_u32_le(gz, trailer_at + 4u64) == input.len().to_u32()
-    let inflated = std.compress.deflate.inflate_raw(gz[10u64..trailer_at], 1024u64)?
-    assert inflated.len() == input.len()
-    assert std.text.from_utf8(inflated)? == input
+    assert std.json.decode<EscapeSample>(escaped)?.text == "</script><img onerror=1>&done"
 }
 
 test "GET / serves pre-compressed br/gz fast path for signed-out and dynamic __boot for signed-in" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, http.SseHub.None } {
         let _ = oath.migrate()?
         let _ = sql.migrate(tables())?
-        let pad_html = "<!doctype html><html><head><style>body{margin:0;padding:0;background:#fff;color:#09090b;font-family:sans-serif}"
         let filler = "/*padding-to-cross-512-bytes*/body{min-height:100vh}.a{display:flex}.b{gap:8px}.c{border:1px solid #e4e4e7}"
-        let html_before = "$pad_html$filler$filler$filler$filler$filler$filler</style></head><body>"
+        let base = test_assets()
         let assets = StaticAssets {
-            html_before
-            html_after: "</body></html>"
-            js_path: "/app.test.js"
-            preload_link: "</app.test.js>; rel=modulepreload"
-            etag: "\"abc123def456\""
-            js_raw: std.bytes.of_str("console.log('raw');")
-            js_br: std.bytes.of_str("BR_BYTES")
-            js_gz: std.bytes.of_str("GZ_BYTES")
-            anon_br: std.bytes.of_str("ANON_BR")
-            anon_gz: std.bytes.of_str("ANON_GZ")
+            html_before: "<!doctype html><html><head><style>body{margin:0;padding:0;background:#fff;color:#09090b;font-family:sans-serif}$filler$filler$filler$filler$filler$filler</style></head><body>"
+            html_after: base.html_after
+            js_path: base.js_path
+            preload_link: base.preload_link
+            etag: base.etag
+            js_raw: base.js_raw
+            js_br: base.js_br
+            js_gz: base.js_gz
+            anon_br: base.anon_br
+            anon_gz: base.anon_gz
         }
         provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages(assets) } {
             let anon = http.call_exchange(http.TestReq.get("/"))
             assert anon.status == 200
-            let anon_body = anon.body_text()?
-            assert anon_body.contains("id=\"__boot\">{\"user\":null,\"todos\":[]}</script>")
+            assert (anon.body_text()?).contains("id=\"__boot\">{\"user\":null,\"todos\":[]}</script>")
             assert (anon.header("Link") ?? "") == "</app.test.js>; rel=modulepreload"
             assert (anon.header("Server-Timing") ?? "").contains("auth;dur=")
 
@@ -240,10 +196,8 @@ test "GET / serves pre-compressed br/gz fast path for signed-out and dynamic __b
             assert anon_gz.body_text()? == "ANON_GZ"
 
             let ada = oath.testing.signed_in("ada@example.com")?
-            let _ = http.call_exchange(oath.testing.page(http.TestReq.post("/rpc").body_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"todos.create\",\"params\":{\"title\":\"SSR task\"}}"), ada))
-            let signed = http.call_exchange(http.TestReq.get("/").header("Cookie", ada.cookie))
-            assert signed.status == 200
-            let signed_body = signed.body_text()?
+            let _ = rpc_as(ada, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"todos.create\",\"params\":{\"title\":\"SSR task\"}}")
+            let signed_body = http.call_exchange(http.TestReq.get("/").header("Cookie", ada.cookie)).body_text()?
             assert signed_body.contains("\"email\":\"ada@example.com\"")
             assert signed_body.contains("\"title\":\"SSR task\"")
 
@@ -285,19 +239,15 @@ test "jsonrpc batch executes multiple calls in one request" {
         let _ = sql.migrate(tables())?
         provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
             let ada = oath.testing.signed_in("ada@example.com")?
-            let batch = "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"todos.create\",\"params\":{\"title\":\"Batched\"}},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"todos.list\"}]"
-            let res = http.call_exchange(oath.testing.page(http.TestReq.post("/rpc").body_text(batch), ada))
+            let res = rpc_as(ada, "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"todos.create\",\"params\":{\"title\":\"Batched\"}},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"todos.list\"}]")
             assert res.status == 200
-            let packet = jsonrpc.parse_response_packet(res.body_text()?)?
-            let responses = match move packet {
+            let responses = match jsonrpc.parse_response_packet(res.body_text()?)? {
                 jsonrpc.ResponsePacket.Batch { responses } => responses
                 _ => { assert false; return }
             }
             assert responses.len() == 2
-            let created = responses[0].decode_result<TodoResult>()?
-            assert created.todo.title == "Batched"
-            let listed = responses[1].decode_result<TodoListResult>()?
-            assert listed.todos.len() == 1
+            assert responses[0].decode_result<TodoResult>()?.todo.title == "Batched"
+            assert responses[1].decode_result<TodoListResult>()?.todos.len() == 1
         }
     }
 }
@@ -312,8 +262,8 @@ test "mutations publish SSE sync frames and /events requires auth" {
             let ada = oath.testing.signed_in("ada@example.com")?
             assert http.SseHub.subscribe(http.ConnId { slot: 1u32, gen: 1u32 }, ada.user.id)
 
-            let created = decode_rpc_resp(http.call_exchange(oath.testing.page(http.TestReq.post("/rpc").body_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"todos.create\",\"params\":{\"title\":\"Live task\"}}"), ada)).body_text()?)?.decode_result<TodoResult>()?
-            let _ = http.call_exchange(oath.testing.page(http.TestReq.post("/rpc").body_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"todos.delete\",\"params\":{\"id\":${created.todo.id}}}"), ada))
+            let id = rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"todos.create\",\"params\":{\"title\":\"Live task\"}}")?.decode_result<TodoResult>()?.todo.id
+            let _ = rpc_as(ada, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"todos.delete\",\"params\":{\"id\":$id}}")
 
             let pending = http.SseHub.drain_pending()
             assert pending.len() == 2

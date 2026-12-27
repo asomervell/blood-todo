@@ -45,23 +45,101 @@ priv fn tables() -> Vec<sql.Migration> {
             name: "todos_user_idx"
             up: "CREATE INDEX idx_todos_user ON todos(user_id, id DESC)"
         }
-        sql.Migration {
-            version: 3
-            name: "dev_letters"
-            up: "CREATE TABLE dev_letters (id INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL)"
-        }
-        sql.Migration {
-            version: 4
-            name: "drop_dev_letters"
-            up: "DROP TABLE IF EXISTS dev_letters"
-        }
     ]
 }
 
-/// Logs outgoing auth emails to stderr (no DB persistence).
 layer Letters: oath.Mailer needs { std.sys.Stdio } {
     fn send(mail: oath.Mail) -> () fails { oath.MailError } {
         std.sys.Stdio.eprintln("--- to ${mail.to}: ${mail.subject()}\n${mail.text()}---")
+    }
+}
+
+priv fn fmt_ms(ns: u64) -> str {
+    let us = ns / 1_000u64
+    let whole = us / 1_000u64
+    let frac = us % 1_000u64
+    if frac < 10u64 { "$whole.00$frac" } else if frac < 100u64 { "$whole.0$frac" } else { "$whole.$frac" }
+}
+
+priv fn accepts_encoding(req: http.Request, enc: str) -> bool {
+    let .Some(hdr) = req.header("Accept-Encoding") else { return false }
+    let hlen = hdr.len()
+    let elen = enc.len()
+    if elen == 0u64 || elen > hlen { return false }
+    for i in 0..=(hlen - elen) {
+        let matched = for j in 0..elen {
+            let b = hdr.byte(i + j)
+            let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if lb != enc.byte(j) { break false }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn escape_script_json(move raw: str) -> str {
+    let len = raw.len()
+    let needs = for i in 0..len {
+        let b = raw.byte(i)
+        if b == 60u8 || b == 62u8 || b == 38u8 { break true }
+    } else {
+        false
+    }
+    if !needs { return raw }
+    let out = std.bytes.Bytes.with_capacity(len + 24u64)
+    for i in 0..len {
+        let b = raw.byte(i)
+        if b == 60u8 {
+            out.push_str("\\u003c")
+        } else if b == 62u8 {
+            out.push_str("\\u003e")
+        } else if b == 38u8 {
+            out.push_str("\\u0026")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? raw
+}
+
+priv fn text_response_maybe_gzip(
+    req: http.Request,
+    status: u16,
+    move body: str,
+    content_type: str,
+    cache_control: str,
+    min_bytes: u64,
+    auth_ns: u64,
+    db_ns: u64,
+    t0: u64,
+    link_header: Option<str>,
+) -> http.Response {
+    let use_gz = body.len() > min_bytes && accepts_encoding(req, "gzip")
+    let (res, timing) = if use_gz {
+        let te = std.perf.now_ns()
+        let gz = std.compress.gzip.compress_level(body, 1u8)
+        let enc_ns = std.perf.now_ns() - te
+        let total_ns = std.perf.now_ns() - t0
+        (
+            http.Response.bytes(status, move gz).with_header("Content-Encoding", "gzip"),
+            "auth;dur=${fmt_ms(auth_ns)}, db;dur=${fmt_ms(db_ns)}, enc;dur=${fmt_ms(enc_ns)}, total;dur=${fmt_ms(total_ns)}",
+        )
+    } else {
+        let total_ns = std.perf.now_ns() - t0
+        (
+            http.Response.text(status, move body),
+            "auth;dur=${fmt_ms(auth_ns)}, db;dur=${fmt_ms(db_ns)}, total;dur=${fmt_ms(total_ns)}",
+        )
+    }
+    let out = res.with_content_type(content_type)
+        .with_header("Vary", "Accept-Encoding")
+        .with_header("Cache-Control", cache_control)
+        .with_header("Server-Timing", timing)
+    match link_header {
+        .Some(link) => out.with_header("Link", link)
+        .None => out
     }
 }
 
@@ -72,25 +150,25 @@ priv fn serve_page(req: http.Request, assets: StaticAssets) -> http.Response nee
     let auth_ns = std.perf.now_ns() - ta
 
     if session is .None {
-        if !assets.anon_br.is_empty() && accepts_encoding(req, "br") {
-            let total_ns = std.perf.now_ns() - t0
-            return http.Response.bytes(200, assets.anon_br.clone())
-                .with_content_type("text/html; charset=utf-8")
-                .with_header("Content-Encoding", "br")
-                .with_header("Vary", "Accept-Encoding")
-                .with_header("Cache-Control", "no-store")
-                .with_header("Link", assets.preload_link)
-                .with_header("Server-Timing", "auth;dur=${fmt_ms(auth_ns)}, total;dur=${fmt_ms(total_ns)}")
+        let picked: Option<(str, Vec<u8>)> = if !assets.anon_br.is_empty() && accepts_encoding(req, "br") {
+            .Some(("br", assets.anon_br.clone()))
+        } else if !assets.anon_gz.is_empty() && accepts_encoding(req, "gzip") {
+            .Some(("gzip", assets.anon_gz.clone()))
+        } else {
+            .None
         }
-        if !assets.anon_gz.is_empty() && accepts_encoding(req, "gzip") {
-            let total_ns = std.perf.now_ns() - t0
-            return http.Response.bytes(200, assets.anon_gz.clone())
-                .with_content_type("text/html; charset=utf-8")
-                .with_header("Content-Encoding", "gzip")
-                .with_header("Vary", "Accept-Encoding")
-                .with_header("Cache-Control", "no-store")
-                .with_header("Link", assets.preload_link)
-                .with_header("Server-Timing", "auth;dur=${fmt_ms(auth_ns)}, total;dur=${fmt_ms(total_ns)}")
+        match move picked {
+            .Some((ce, payload)) => {
+                let total_ns = std.perf.now_ns() - t0
+                return http.Response.bytes(200, move payload)
+                    .with_content_type("text/html; charset=utf-8")
+                    .with_header("Content-Encoding", ce)
+                    .with_header("Vary", "Accept-Encoding")
+                    .with_header("Cache-Control", "no-store")
+                    .with_header("Link", assets.preload_link)
+                    .with_header("Server-Timing", "auth;dur=${fmt_ms(auth_ns)}, total;dur=${fmt_ms(total_ns)}")
+            }
+            .None => ()
         }
     }
 
@@ -100,10 +178,7 @@ priv fn serve_page(req: http.Request, assets: StaticAssets) -> http.Response nee
             let td = std.perf.now_ns()
             let todos = query_user_todos(now.user.id) ?? []
             db_ns = std.perf.now_ns() - td
-            BootPayload {
-                user: .Some(BootUser { id: now.user.id, email: now.user.email })
-                todos
-            }
+            BootPayload { user: .Some(BootUser { id: now.user.id, email: now.user.email }), todos }
         }
         .None => BootPayload { user: .None, todos: [] }
     }
@@ -118,18 +193,7 @@ priv fn serve_page(req: http.Request, assets: StaticAssets) -> http.Response nee
     buf.push_str(assets.html_after)
     let html = buf.to_str() ?? ""
 
-    text_response_maybe_gzip(
-        req,
-        200,
-        move html,
-        "text/html; charset=utf-8",
-        "no-store",
-        512u64,
-        auth_ns,
-        db_ns,
-        t0,
-        .Some(assets.preload_link.clone()),
-    )
+    text_response_maybe_gzip(req, 200, move html, "text/html; charset=utf-8", "no-store", 512u64, auth_ns, db_ns, t0, .Some(assets.preload_link.clone()))
 }
 
 priv fn serve_js(req: http.Request, assets: StaticAssets) -> http.Response {
@@ -145,19 +209,15 @@ priv fn serve_js(req: http.Request, assets: StaticAssets) -> http.Response {
     }
 
     let res = if !assets.js_br.is_empty() && accepts_encoding(req, "br") {
-        http.Response.bytes(200, assets.js_br.clone())
-            .with_content_type("text/javascript; charset=utf-8")
-            .with_header("Content-Encoding", "br")
+        http.Response.bytes(200, assets.js_br.clone()).with_header("Content-Encoding", "br")
     } else if !assets.js_gz.is_empty() && accepts_encoding(req, "gzip") {
-        http.Response.bytes(200, assets.js_gz.clone())
-            .with_content_type("text/javascript; charset=utf-8")
-            .with_header("Content-Encoding", "gzip")
+        http.Response.bytes(200, assets.js_gz.clone()).with_header("Content-Encoding", "gzip")
     } else {
         http.Response.bytes(200, assets.js_raw.clone())
-            .with_content_type("text/javascript; charset=utf-8")
     }
     let total_ns = std.perf.now_ns() - t0
-    res.with_header("ETag", assets.etag)
+    res.with_content_type("text/javascript; charset=utf-8")
+        .with_header("ETag", assets.etag)
         .with_header("Cache-Control", cache)
         .with_header("Vary", "Accept-Encoding")
         .with_header("Server-Timing", "total;dur=${fmt_ms(total_ns)}")
@@ -174,29 +234,23 @@ priv fn serve_events(meta: http.RequestMeta, req: http.Request) -> http.Outcome 
     }
 }
 
-/// Serves the lean SolidJS SPA with 1-RTT `__boot` injection, pre-compressed Brotli-11 anon HTML & JS,
-/// SSE real-time sync (`GET /events`), and JSON-RPC 2.0 + batching (`POST /rpc`).
 /// Route IDs must stay below `0x4F41_0000`.
 layer Pages(assets: StaticAssets): http.Exchange needs { oath.Auth, sql.Db, std.sys.Clock, http.SseHub } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 1)?
         b.add(.Get, "/confirm", 2)?
         b.add(.Get, "/reset", 3)?
-        b.add(.Get, "/new-email", 4)?
-        b.add(.Get, assets.js_path, 5)?
-        if assets.js_path != "/app.js" {
-            b.add(.Get, "/app.js", 6)?
-        }
-        b.add(.Get, "/events", 7)?
-        b.add(.Post, "/rpc", 10)?
+        b.add(.Get, assets.js_path, 4)?
+        b.add(.Get, "/events", 5)?
+        b.add(.Post, "/rpc", 6)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         match meta.route_id {
-            1 | 2 | 3 | 4 => .Reply(serve_page(req, assets))
-            5 | 6 => .Reply(serve_js(req, assets))
-            7 => serve_events(meta, req)
-            10 => .Reply(handle_rpc(req))
+            1 | 2 | 3 => .Reply(serve_page(req, assets))
+            4 => .Reply(serve_js(req, assets))
+            5 => serve_events(meta, req)
+            6 => .Reply(handle_rpc(req))
             _ => .Reply(http.unmatched_response(req) ?? http.Response.status(404))
         }
     }
@@ -213,16 +267,11 @@ layer Pages(assets: StaticAssets): http.Exchange needs { oath.Auth, sql.Db, std.
 }
 
 priv fn read_optional(file_path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    if std.sys.Fs.exists(file_path)? {
-        std.sys.Fs.read(file_path)?
-    } else {
-        []
-    }
+    if std.sys.Fs.exists(file_path)? { std.sys.Fs.read(file_path)? } else { [] }
 }
 
 priv fn load_assets(web_dist: str) -> StaticAssets needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let manifest_raw = std.sys.Fs.read_text("$web_dist/manifest.json")?
-    let manifest = std.json.decode<AssetManifest>(manifest_raw)?
+    let manifest = std.json.decode<AssetManifest>(std.sys.Fs.read_text("$web_dist/manifest.json")?)?
     let html = std.sys.Fs.read_text("$web_dist/index.html")?
     let (html_before, html_after) = try {
         let idx = html.find(BOOT_MARKER)?
@@ -231,11 +280,6 @@ priv fn load_assets(web_dist: str) -> StaticAssets needs { std.sys.Fs } fails { 
         NotFound { .. } => (html, "")
     }
     let js_file = manifest.js_file
-    let js_raw = std.sys.Fs.read("$web_dist/$js_file")?
-    let js_br = read_optional("$web_dist/$js_file.br")?
-    let js_gz = read_optional("$web_dist/$js_file.gz")?
-    let anon_br = read_optional("$web_dist/index.anon.html.br")?
-    let anon_gz = read_optional("$web_dist/index.anon.html.gz")?
     let js_path = "/$js_file"
     StaticAssets {
         html_before
@@ -243,11 +287,11 @@ priv fn load_assets(web_dist: str) -> StaticAssets needs { std.sys.Fs } fails { 
         js_path
         preload_link: "<$js_path>; rel=modulepreload"
         etag: manifest.etag
-        js_raw
-        js_br
-        js_gz
-        anon_br
-        anon_gz
+        js_raw: std.sys.Fs.read("$web_dist/$js_file")?
+        js_br: read_optional("$web_dist/$js_file.br")?
+        js_gz: read_optional("$web_dist/$js_file.gz")?
+        anon_br: read_optional("$web_dist/index.anon.html.br")?
+        anon_gz: read_optional("$web_dist/index.anon.html.gz")?
     }
 }
 
@@ -257,18 +301,13 @@ priv fn parse_port(raw: Option<str>) -> u16 {
     if parsed == 0 || parsed > 65535 { 3000 } else { parsed.to_u16() }
 }
 
-priv fn strip_trailing_slash(raw: str) -> str {
-    let s = raw.trim()
-    while s.ends_with("/") {
-        s = s[0..s.len() - 1].clone()
-    }
-    s
-}
-
 priv fn build_oath_config(port: u16, origin_env: Option<str>) -> oath.Config {
     let origin = match origin_env {
         .Some(raw) => {
-            let cleaned = strip_trailing_slash(raw)
+            let cleaned = raw.trim()
+            while cleaned.ends_with("/") {
+                cleaned = cleaned[0..cleaned.len() - 1].clone()
+            }
             if cleaned.is_empty() { "http://localhost:$port" } else { cleaned }
         }
         .None => "http://localhost:$port"
