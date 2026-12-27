@@ -97,11 +97,27 @@ export default function App() {
     syncRouteToken();
   };
 
+  const upsertTodo = (todo: Todo) => {
+    setTodos((items) =>
+      items.some((t) => t.id === todo.id)
+        ? items.map((t) => (t.id === todo.id ? todo : t))
+        : [todo, ...items],
+    );
+  };
+
   const loadTodos = async () => {
     setTodosLoading(true);
     setTodoError(null);
     try {
-      setTodos(await listTodos());
+      const rows = await listTodos();
+      const seen = new Set<number>();
+      setTodos(
+        rows.filter((t) => {
+          if (seen.has(t.id)) return false;
+          seen.add(t.id);
+          return true;
+        }),
+      );
       setTodosLoaded(true);
     } catch (err) {
       if (err instanceof RpcError && err.code === -32001) {
@@ -147,11 +163,7 @@ export default function App() {
               | { kind: "upsert"; todo: Todo }
               | { kind: "delete"; id: number };
             if (msg.kind === "upsert") {
-              setTodos((items) =>
-                items.some((t) => t.id === msg.todo.id)
-                  ? items.map((t) => (t.id === msg.todo.id ? msg.todo : t))
-                  : [msg.todo, ...items],
-              );
+              upsertTodo(msg.todo);
             } else if (msg.kind === "delete") {
               setTodos((items) => items.filter((t) => t.id !== msg.id));
               if (editingId() === msg.id) cancelEdit();
@@ -251,13 +263,14 @@ export default function App() {
 
   const handleAdd = async (e: SubmitEvent) => {
     e.preventDefault();
+    if (todoBusy()) return;
     const title = newTitle().trim();
     if (!title) return;
     setTodoBusy(true);
     setTodoError(null);
     try {
       const created = await createTodo(title);
-      setTodos((prev) => [created, ...prev]);
+      upsertTodo(created);
       setNewTitle("");
     } catch (err) {
       if (err instanceof RpcError && err.code === -32001) {
@@ -276,7 +289,7 @@ export default function App() {
     setTodos((items) => items.map((t) => (t.id === todo.id ? { ...t, done: !t.done } : t)));
     try {
       const updated = await toggleTodo(todo.id);
-      setTodos((items) => items.map((t) => (t.id === updated.id ? updated : t)));
+      upsertTodo(updated);
     } catch (err) {
       setTodos(prev);
       if (err instanceof RpcError && err.code === -32001) {
@@ -308,7 +321,7 @@ export default function App() {
     setTodoError(null);
     try {
       const updated = await renameTodo(id, title);
-      setTodos((items) => items.map((t) => (t.id === updated.id ? updated : t)));
+      upsertTodo(updated);
       cancelEdit();
     } catch (err) {
       if (err instanceof RpcError && err.code === -32001) {
