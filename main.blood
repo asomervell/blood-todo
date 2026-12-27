@@ -1,0 +1,318 @@
+namespace todo
+
+priv const BOOT_MARKER: str = "<!--__BOOT__-->"
+
+@derive(std.Json)
+priv struct AssetManifest {
+    js_file: str
+    etag: str
+}
+
+@derive(std.Json)
+priv struct BootUser {
+    id: str
+    email: str
+}
+
+@derive(std.Json)
+priv struct BootPayload {
+    user: Option<BootUser>
+    todos: Vec<Todo>
+}
+
+pub struct StaticAssets {
+    pub html_before: str
+    pub html_after: str
+    pub js_path: str
+    pub preload_link: str
+    pub etag: str
+    pub js_raw: Vec<u8>
+    pub js_br: Vec<u8>
+    pub js_gz: Vec<u8>
+    pub anon_br: Vec<u8>
+    pub anon_gz: Vec<u8>
+}
+
+priv fn tables() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 1
+            name: "todos"
+            up: "CREATE TABLE todos (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL REFERENCES oath_users(id) ON DELETE CASCADE, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)"
+        }
+        sql.Migration {
+            version: 2
+            name: "todos_user_idx"
+            up: "CREATE INDEX idx_todos_user ON todos(user_id, id DESC)"
+        }
+        sql.Migration {
+            version: 3
+            name: "dev_letters"
+            up: "CREATE TABLE dev_letters (id INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL)"
+        }
+        sql.Migration {
+            version: 4
+            name: "drop_dev_letters"
+            up: "DROP TABLE IF EXISTS dev_letters"
+        }
+    ]
+}
+
+/// Logs outgoing auth emails to stderr (no DB persistence).
+layer Letters: oath.Mailer needs { std.sys.Stdio } {
+    fn send(mail: oath.Mail) -> () fails { oath.MailError } {
+        std.sys.Stdio.eprintln("--- to ${mail.to}: ${mail.subject()}\n${mail.text()}---")
+    }
+}
+
+priv fn serve_page(req: http.Request, assets: StaticAssets) -> http.Response needs { oath.Auth, sql.Db } {
+    let t0 = std.perf.now_ns()
+    let ta = std.perf.now_ns()
+    let session = oath.http.session(req) ?? .None
+    let auth_ns = std.perf.now_ns() - ta
+
+    if session is .None {
+        if !assets.anon_br.is_empty() && accepts_encoding(req, "br") {
+            let total_ns = std.perf.now_ns() - t0
+            return http.Response.bytes(200, assets.anon_br.clone())
+                .with_content_type("text/html; charset=utf-8")
+                .with_header("Content-Encoding", "br")
+                .with_header("Vary", "Accept-Encoding")
+                .with_header("Cache-Control", "no-store")
+                .with_header("Link", assets.preload_link)
+                .with_header("Server-Timing", "auth;dur=${fmt_ms(auth_ns)}, total;dur=${fmt_ms(total_ns)}")
+        }
+        if !assets.anon_gz.is_empty() && accepts_encoding(req, "gzip") {
+            let total_ns = std.perf.now_ns() - t0
+            return http.Response.bytes(200, assets.anon_gz.clone())
+                .with_content_type("text/html; charset=utf-8")
+                .with_header("Content-Encoding", "gzip")
+                .with_header("Vary", "Accept-Encoding")
+                .with_header("Cache-Control", "no-store")
+                .with_header("Link", assets.preload_link)
+                .with_header("Server-Timing", "auth;dur=${fmt_ms(auth_ns)}, total;dur=${fmt_ms(total_ns)}")
+        }
+    }
+
+    let db_ns: u64 = 0u64
+    let boot = match session {
+        .Some(now) => {
+            let td = std.perf.now_ns()
+            let todos = query_user_todos(now.user.id) ?? []
+            db_ns = std.perf.now_ns() - td
+            BootPayload {
+                user: .Some(BootUser { id: now.user.id, email: now.user.email })
+                todos
+            }
+        }
+        .None => BootPayload { user: .None, todos: [] }
+    }
+
+    let encoded_boot = std.json.encode<BootPayload>(boot)
+    let json = escape_script_json(move encoded_boot)
+    let buf = std.bytes.Bytes.with_capacity(assets.html_before.len() + json.len() + assets.html_after.len() + 64u64)
+    buf.push_str(assets.html_before)
+    buf.push_str("<script type=\"application/json\" id=\"__boot\">")
+    buf.push_str(json)
+    buf.push_str("</script>")
+    buf.push_str(assets.html_after)
+    let html = buf.to_str() ?? ""
+
+    text_response_maybe_gzip(
+        req,
+        200,
+        move html,
+        "text/html; charset=utf-8",
+        "no-store",
+        512u64,
+        auth_ns,
+        db_ns,
+        t0,
+        .Some(assets.preload_link.clone()),
+    )
+}
+
+priv fn serve_js(req: http.Request, assets: StaticAssets) -> http.Response {
+    let t0 = std.perf.now_ns()
+    let cache = "public, max-age=31536000, immutable"
+    if (req.header("If-None-Match") ?? "") == assets.etag {
+        let total_ns = std.perf.now_ns() - t0
+        return http.Response.empty(304)
+            .with_header("ETag", assets.etag)
+            .with_header("Cache-Control", cache)
+            .with_header("Vary", "Accept-Encoding")
+            .with_header("Server-Timing", "total;dur=${fmt_ms(total_ns)}")
+    }
+
+    let res = if !assets.js_br.is_empty() && accepts_encoding(req, "br") {
+        http.Response.bytes(200, assets.js_br.clone())
+            .with_content_type("text/javascript; charset=utf-8")
+            .with_header("Content-Encoding", "br")
+    } else if !assets.js_gz.is_empty() && accepts_encoding(req, "gzip") {
+        http.Response.bytes(200, assets.js_gz.clone())
+            .with_content_type("text/javascript; charset=utf-8")
+            .with_header("Content-Encoding", "gzip")
+    } else {
+        http.Response.bytes(200, assets.js_raw.clone())
+            .with_content_type("text/javascript; charset=utf-8")
+    }
+    let total_ns = std.perf.now_ns() - t0
+    res.with_header("ETag", assets.etag)
+        .with_header("Cache-Control", cache)
+        .with_header("Vary", "Accept-Encoding")
+        .with_header("Server-Timing", "total;dur=${fmt_ms(total_ns)}")
+}
+
+priv fn serve_events(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs { oath.Auth, http.SseHub } {
+    let .Some(now) = oath.http.session(req) ?? .None else {
+        return .Reply(http.Response.status(401))
+    }
+    let _ = http.SseHub.subscribe(meta.conn_id, now.user.id)
+    .Sse {
+        head: http.ResponseHead { status: 200u16 }
+        config: http.SseConfig { heartbeat_ms: 25_000u64 }
+    }
+}
+
+/// Serves the lean SolidJS SPA with 1-RTT `__boot` injection, pre-compressed Brotli-11 anon HTML & JS,
+/// SSE real-time sync (`GET /events`), and JSON-RPC 2.0 + batching (`POST /rpc`).
+/// Route IDs must stay below `0x4F41_0000`.
+layer Pages(assets: StaticAssets): http.Exchange needs { oath.Auth, sql.Db, std.sys.Clock, http.SseHub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+        b.add(.Get, "/confirm", 2)?
+        b.add(.Get, "/reset", 3)?
+        b.add(.Get, "/new-email", 4)?
+        b.add(.Get, assets.js_path, 5)?
+        if assets.js_path != "/app.js" {
+            b.add(.Get, "/app.js", 6)?
+        }
+        b.add(.Get, "/events", 7)?
+        b.add(.Post, "/rpc", 10)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match meta.route_id {
+            1 | 2 | 3 | 4 => .Reply(serve_page(req, assets))
+            5 | 6 => .Reply(serve_js(req, assets))
+            7 => serve_events(meta, req)
+            10 => .Reply(handle_rpc(req))
+            _ => .Reply(http.unmatched_response(req) ?? http.Response.status(404))
+        }
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        head.headers.set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'") ?? ()
+        head.headers.set("X-Content-Type-Options", "nosniff") ?? ()
+        head.headers.set("Referrer-Policy", "no-referrer") ?? ()
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+    }
+}
+
+priv fn read_optional(file_path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(file_path)? {
+        std.sys.Fs.read(file_path)?
+    } else {
+        []
+    }
+}
+
+priv fn load_assets(web_dist: str) -> StaticAssets needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let manifest_raw = std.sys.Fs.read_text("$web_dist/manifest.json")?
+    let manifest = std.json.decode<AssetManifest>(manifest_raw)?
+    let html = std.sys.Fs.read_text("$web_dist/index.html")?
+    let (html_before, html_after) = try {
+        let idx = html.find(BOOT_MARKER)?
+        (html[0..idx].clone(), html[idx + BOOT_MARKER.len()..html.len()].clone())
+    } catch {
+        NotFound { .. } => (html, "")
+    }
+    let js_file = manifest.js_file
+    let js_raw = std.sys.Fs.read("$web_dist/$js_file")?
+    let js_br = read_optional("$web_dist/$js_file.br")?
+    let js_gz = read_optional("$web_dist/$js_file.gz")?
+    let anon_br = read_optional("$web_dist/index.anon.html.br")?
+    let anon_gz = read_optional("$web_dist/index.anon.html.gz")?
+    let js_path = "/$js_file"
+    StaticAssets {
+        html_before
+        html_after
+        js_path
+        preload_link: "<$js_path>; rel=modulepreload"
+        etag: manifest.etag
+        js_raw
+        js_br
+        js_gz
+        anon_br
+        anon_gz
+    }
+}
+
+priv fn parse_port(raw: Option<str>) -> u16 {
+    let .Some(s) = raw else { return 3000 }
+    let parsed = std.num.parse_u64(s.trim()) ?? 3000
+    if parsed == 0 || parsed > 65535 { 3000 } else { parsed.to_u16() }
+}
+
+priv fn strip_trailing_slash(raw: str) -> str {
+    let s = raw.trim()
+    while s.ends_with("/") {
+        s = s[0..s.len() - 1].clone()
+    }
+    s
+}
+
+priv fn build_oath_config(port: u16, origin_env: Option<str>) -> oath.Config {
+    let origin = match origin_env {
+        .Some(raw) => {
+            let cleaned = strip_trailing_slash(raw)
+            if cleaned.is_empty() { "http://localhost:$port" } else { cleaned }
+        }
+        .None => "http://localhost:$port"
+    }
+    let also: Vec<str> = if origin.starts_with("http://localhost") && origin != "http://localhost:5173" {
+        ["http://localhost:5173"]
+    } else {
+        []
+    }
+    oath.Config { origin, also }
+}
+
+pub fn main() fails {
+    std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, oath.Error, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let port = parse_port(std.sys.Env.var("PORT"))
+        let db_path = std.sys.Env.var("DB_PATH") ?? "todo.db"
+        let web_dist = std.sys.Env.var("WEB_DIST") ?? "web/dist"
+
+        let assets = load_assets(web_dist)?
+        let config = build_oath_config(port, std.sys.Env.var("ORIGIN"))
+        let client_header = std.sys.Env.var("CLIENT_HEADER")
+
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { readers: 4u64, trusted: true }) } {
+            let _ = oath.migrate()?
+            let _ = sql.migrate(tables())?
+            provide {
+                log.Stderr(log.Stderr.Config {}),
+                Letters,
+                oath.Github.None,
+                oath.Hooks.None,
+                oath.SecondStep.None,
+                oath.Auth.With(config),
+                oath.http.Routes.None,
+                http.SseHub.Memory(http.SseHubConfig {}),
+                http.WorkerHandler.None,
+                http.Ticker.None,
+                http.PipeLane.None,
+                Pages(assets),
+            } {
+                std.sys.Stdio.eprintln("Listening on http://localhost:$port (origin: ${config.origin})")
+                oath.http.serve_with(port, oath.http.Options { client_header })?
+            }
+        }
+    }
+}

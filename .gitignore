@@ -1,0 +1,9 @@
+.blood/
+*.db
+*.db-wal
+*.db-shm
+todo-server
+todo-server.new
+web/node_modules/
+web/dist/
+.DS_Store
