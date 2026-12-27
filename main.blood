@@ -31,6 +31,7 @@ pub struct StaticAssets {
     pub js_gz: Vec<u8>
     pub anon_br: Vec<u8>
     pub anon_gz: Vec<u8>
+    pub prefix_gz: Vec<u8>
 }
 
 priv fn tables() -> Vec<sql.Migration> {
@@ -185,6 +186,26 @@ priv fn serve_page(req: http.Request, assets: StaticAssets) -> http.Response nee
 
     let encoded_boot = std.json.encode<BootPayload>(boot)
     let json = escape_script_json(move encoded_boot)
+    if !assets.prefix_gz.is_empty() && accepts_encoding(req, "gzip") {
+        let te = std.perf.now_ns()
+        let tail = std.bytes.Bytes.with_capacity(json.len() + assets.html_after.len() + 16u64)
+        tail.push_str(json)
+        tail.push_str("</script>")
+        tail.push_str(assets.html_after)
+        let tail_gz = std.compress.gzip.compress_level(tail.view_of(), 1u8)
+        let out = std.bytes.Bytes.with_capacity(assets.prefix_gz.len() + tail_gz.len())
+        out.push_bytes(assets.prefix_gz)
+        out.push_bytes(tail_gz)
+        let enc_ns = std.perf.now_ns() - te
+        let total_ns = std.perf.now_ns() - t0
+        return http.Response.bytes(200, std.bytes.Bytes.into_vec(move out))
+            .with_content_type("text/html; charset=utf-8")
+            .with_header("Content-Encoding", "gzip")
+            .with_header("Vary", "Accept-Encoding")
+            .with_header("Cache-Control", "no-store")
+            .with_header("Link", assets.preload_link)
+            .with_header("Server-Timing", "auth;dur=${fmt_ms(auth_ns)}, db;dur=${fmt_ms(db_ns)}, enc;dur=${fmt_ms(enc_ns)}, total;dur=${fmt_ms(total_ns)}")
+    }
     let buf = std.bytes.Bytes.with_capacity(assets.html_before.len() + json.len() + assets.html_after.len() + 64u64)
     buf.push_str(assets.html_before)
     buf.push_str("<script type=\"application/json\" id=\"__boot\">")
@@ -292,6 +313,7 @@ priv fn load_assets(web_dist: str) -> StaticAssets needs { std.sys.Fs } fails { 
         js_gz: read_optional("$web_dist/$js_file.gz")?
         anon_br: read_optional("$web_dist/index.anon.html.br")?
         anon_gz: read_optional("$web_dist/index.anon.html.gz")?
+        prefix_gz: read_optional("$web_dist/index.prefix.html.gz")?
     }
 }
 
@@ -336,7 +358,6 @@ pub fn main() fails {
             let _ = oath.migrate()?
             let _ = sql.migrate(tables())?
             provide {
-                log.Stderr(log.Stderr.Config {}),
                 Letters,
                 oath.Github.None,
                 oath.Hooks.None,

@@ -1,5 +1,13 @@
 namespace todo
 
+priv bundle TestBase = { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory }
+priv bundle TestOath = { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None }
+
+priv fn init_db() needs { sql.Db } fails { sql.Error } {
+    let _ = oath.migrate()?
+    let _ = sql.migrate(tables())?
+}
+
 priv fn test_assets() -> StaticAssets {
     StaticAssets {
         html_before: "<!doctype html><html><head><title>Todos</title></head><body>"
@@ -12,6 +20,7 @@ priv fn test_assets() -> StaticAssets {
         js_gz: std.bytes.of_str("GZ_BYTES")
         anon_br: std.bytes.of_str("ANON_BR")
         anon_gz: std.bytes.of_str("ANON_GZ")
+        prefix_gz: []
     }
 }
 
@@ -24,10 +33,9 @@ priv fn rpc_json(user: oath.testing.SignedIn, body: str) -> jsonrpc.Response nee
 }
 
 test "unauthenticated rpc returns -32001 unauthorized with Server-Timing" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, http.SseHub.None } {
-        let _ = oath.migrate()?
-        let _ = sql.migrate(tables())?
-        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
+    provide { TestBase, http.SseHub.None } {
+        init_db()?
+        provide { TestOath, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
             let req = http.TestReq.post("/rpc")
                 .header("Origin", "http://localhost:3000")
                 .header("Content-Type", "application/json")
@@ -44,10 +52,9 @@ test "unauthenticated rpc returns -32001 unauthorized with Server-Timing" {
 }
 
 test "cross-origin rpc is rejected with 403 even with session cookie" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, http.SseHub.None } {
-        let _ = oath.migrate()?
-        let _ = sql.migrate(tables())?
-        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
+    provide { TestBase, http.SseHub.None } {
+        init_db()?
+        provide { TestOath, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
             let ada = oath.testing.signed_in("ada@example.com")?
             let forged = http.TestReq.post("/rpc")
                 .header("Origin", "https://evil.example")
@@ -60,10 +67,9 @@ test "cross-origin rpc is rejected with 403 even with session cookie" {
 }
 
 test "signed-in user full todo crud flow" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, http.SseHub.None } {
-        let _ = oath.migrate()?
-        let _ = sql.migrate(tables())?
-        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
+    provide { TestBase, http.SseHub.None } {
+        init_db()?
+        provide { TestOath, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
             let ada = oath.testing.signed_in("ada@example.com")?
 
             let created = rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"todos.create\",\"params\":{\"title\":\"  Buy milk  \"}}")?.decode_result<TodoResult>()?
@@ -71,30 +77,23 @@ test "signed-in user full todo crud flow" {
             assert !created.todo.done
 
             let id = created.todo.id
-            let toggled = rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"todos.toggle\",\"params\":{\"id\":$id}}")?.decode_result<TodoResult>()?
-            assert toggled.todo.done
-
-            let renamed = rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"todos.rename\",\"params\":{\"id\":$id,\"title\":\"Buy oat milk\"}}")?.decode_result<TodoResult>()?
-            assert renamed.todo.title == "Buy oat milk"
+            assert rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"todos.toggle\",\"params\":{\"id\":$id}}")?.decode_result<TodoResult>()?.todo.done
+            assert rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"todos.rename\",\"params\":{\"id\":$id,\"title\":\"Buy oat milk\"}}")?.decode_result<TodoResult>()?.todo.title == "Buy oat milk"
 
             let listed = rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"todos.list\"}")?.decode_result<TodoListResult>()?
             assert listed.todos.len() == 1
             assert listed.todos[0].title == "Buy oat milk"
 
-            let deleted = rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"todos.delete\",\"params\":{\"id\":$id}}")?.decode_result<DeleteResult>()?
-            assert deleted.deleted
-
-            let empty = rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"todos.list\"}")?.decode_result<TodoListResult>()?
-            assert empty.todos.len() == 0
+            assert rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"todos.delete\",\"params\":{\"id\":$id}}")?.decode_result<DeleteResult>()?.deleted
+            assert rpc_json(ada, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"todos.list\"}")?.decode_result<TodoListResult>()?.todos.len() == 0
         }
     }
 }
 
 test "users cannot read or modify another users todos" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, http.SseHub.None } {
-        let _ = oath.migrate()?
-        let _ = sql.migrate(tables())?
-        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
+    provide { TestBase, http.SseHub.None } {
+        init_db()?
+        provide { TestOath, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
             let ada = oath.testing.signed_in("ada@example.com")?
             let bob = oath.testing.signed_in("bob@example.com")?
 
@@ -113,10 +112,9 @@ test "users cannot read or modify another users todos" {
 }
 
 test "jsonrpc errors for parse, method not found, and invalid params" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, http.SseHub.None } {
-        let _ = oath.migrate()?
-        let _ = sql.migrate(tables())?
-        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
+    provide { TestBase, http.SseHub.None } {
+        init_db()?
+        provide { TestOath, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
             let ada = oath.testing.signed_in("ada@example.com")?
 
             let .Some(parse_err) = rpc_json(ada, "{not json")?.error() else { assert false; return }
@@ -160,14 +158,15 @@ test "escape_script_json escapes HTML delimiters and round-trips through json de
     assert std.json.decode<EscapeSample>(escaped)?.text == "</script><img onerror=1>&done"
 }
 
-test "GET / serves pre-compressed br/gz fast path for signed-out and dynamic __boot for signed-in" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, http.SseHub.None } {
-        let _ = oath.migrate()?
-        let _ = sql.migrate(tables())?
+test "GET / serves pre-compressed br/gz fast path for signed-out and 2-member gzip for signed-in" {
+    provide { TestBase, http.SseHub.None } {
+        init_db()?
         let filler = "/*padding-to-cross-512-bytes*/body{min-height:100vh}.a{display:flex}.b{gap:8px}.c{border:1px solid #e4e4e7}"
+        let html_before = "<!doctype html><html><head><style>body{margin:0;padding:0;background:#fff;color:#09090b;font-family:sans-serif}$filler$filler$filler$filler$filler$filler</style></head><body>"
+        let prefix_gz = std.compress.gzip.compress_level("$html_before<script type=\"application/json\" id=\"__boot\">", 1u8)
         let base = test_assets()
         let assets = StaticAssets {
-            html_before: "<!doctype html><html><head><style>body{margin:0;padding:0;background:#fff;color:#09090b;font-family:sans-serif}$filler$filler$filler$filler$filler$filler</style></head><body>"
+            html_before
             html_after: base.html_after
             js_path: base.js_path
             preload_link: base.preload_link
@@ -177,8 +176,9 @@ test "GET / serves pre-compressed br/gz fast path for signed-out and dynamic __b
             js_gz: base.js_gz
             anon_br: base.anon_br
             anon_gz: base.anon_gz
+            prefix_gz
         }
-        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages(assets) } {
+        provide { TestOath, oath.Auth.With(oath.testing.config()), Pages(assets) } {
             let anon = http.call_exchange(http.TestReq.get("/"))
             assert anon.status == 200
             assert (anon.body_text()?).contains("id=\"__boot\">{\"user\":null,\"todos\":[]}</script>")
@@ -205,15 +205,18 @@ test "GET / serves pre-compressed br/gz fast path for signed-out and dynamic __b
             assert signed_gz.status == 200
             assert (signed_gz.header("Content-Encoding") ?? "") == "gzip"
             assert (signed_gz.header("Server-Timing") ?? "").contains("enc;dur=")
+            let decoded = std.text.from_utf8(std.compress.gzip.decompress(signed_gz.body, 65536u64)?)?
+            assert decoded.contains("<style>")
+            assert decoded.contains("\"email\":\"ada@example.com\"")
+            assert decoded.contains("\"title\":\"SSR task\"")
         }
     }
 }
 
 test "static js route serves br, gzip, immutable cache headers, and 304" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, http.SseHub.None } {
-        let _ = oath.migrate()?
-        let _ = sql.migrate(tables())?
-        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
+    provide { TestBase, http.SseHub.None } {
+        init_db()?
+        provide { TestOath, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
             let br = http.call_exchange(http.TestReq.get("/app.test.js").header("Accept-Encoding", "br, gzip"))
             assert br.status == 200
             assert (br.header("Content-Encoding") ?? "") == "br"
@@ -234,10 +237,9 @@ test "static js route serves br, gzip, immutable cache headers, and 304" {
 }
 
 test "jsonrpc batch executes multiple calls in one request" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, http.SseHub.None } {
-        let _ = oath.migrate()?
-        let _ = sql.migrate(tables())?
-        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
+    provide { TestBase, http.SseHub.None } {
+        init_db()?
+        provide { TestOath, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
             let ada = oath.testing.signed_in("ada@example.com")?
             let res = rpc_as(ada, "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"todos.create\",\"params\":{\"title\":\"Batched\"}},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"todos.list\"}]")
             assert res.status == 200
@@ -253,10 +255,9 @@ test "jsonrpc batch executes multiple calls in one request" {
 }
 
 test "mutations publish SSE sync frames and /events requires auth" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
-        let _ = oath.migrate()?
-        let _ = sql.migrate(tables())?
-        provide { http.SseHub.Memory(http.SseHubConfig {}), oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
+    provide { TestBase } {
+        init_db()?
+        provide { http.SseHub.Memory(http.SseHubConfig {}), TestOath, oath.Auth.With(oath.testing.config()), Pages(test_assets()) } {
             assert http.call_exchange(http.TestReq.get("/events")).status == 401
 
             let ada = oath.testing.signed_in("ada@example.com")?

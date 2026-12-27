@@ -38,16 +38,6 @@ Lock {
       path: "pkg/jsonrpc"
     }
     LockedDep {
-      name: "log"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.24"
-      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
-      hash: "blake3:ae4b7eb66c333cbab41afb6a0328b5768b1fd22eb0fc6182343ce7347b1da100"
-      path: "pkg/log"
-      caps: [.Clock, .Env, .Fs, .Stdio]
-    }
-    LockedDep {
       name: "oath"
       url: "https://github.com/baronunread/blood-oath.git"
       version: "0.1.0"

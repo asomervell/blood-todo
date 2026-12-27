@@ -49,6 +49,12 @@ function inlineCssAndPrecompress(): Plugin {
         '<script type="application/json" id="__boot">{"user":null,"todos":[]}</script>',
       );
       writeCompressed(path.join(distDir, "index.anon.html"), Buffer.from(anonHtml, "utf8"));
+      const bootIdx = html.indexOf("<!--__BOOT__-->");
+      const prefixHtml = `${html.slice(0, bootIdx)}<script type="application/json" id="__boot">`;
+      fs.writeFileSync(
+        path.join(distDir, "index.prefix.html.gz"),
+        zlib.gzipSync(Buffer.from(prefixHtml, "utf8"), { level: 9 }),
+      );
 
       const jsPath = path.join(distDir, jsFile);
       const jsBuf = fs.readFileSync(jsPath);
@@ -62,6 +68,7 @@ function inlineCssAndPrecompress(): Plugin {
 
 export default defineConfig({
   plugins: [solid(), inlineCssAndPrecompress()],
+  esbuild: { legalComments: "none" },
   build: {
     target: "es2022",
     cssCodeSplit: false,
